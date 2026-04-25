@@ -1,0 +1,199 @@
+{
+  "name": "05 - Aplicar Actualizaciones Pendientes a PCO",
+  "nodes": [
+    {
+      "id": "manual-trigger",
+      "name": "Aplicar Actualizaciones Pendientes",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "parameters": {}
+    },
+    {
+      "id": "schedule-trigger",
+      "name": "Cron cada hora",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 440],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "get-pending-updates",
+      "name": "Obtener Actualizaciones Pendientes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 360],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/pending_updates",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "status", "value": "eq.pending" },
+            { "name": "select", "value": "*" },
+            { "name": "order", "value": "created_at.asc" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "split-updates",
+      "name": "Procesar Actualización",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 360],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const updates = $input.first().json;\nif (!Array.isArray(updates) || updates.length === 0) {\n  console.log('No hay actualizaciones pendientes');\n  return [];\n}\nconsole.log(`Procesando ${updates.length} actualizaciones pendientes para PCO`);\nreturn updates.map(u => ({ json: u }));\n"
+      }
+    },
+    {
+      "id": "prepare-pco-patch",
+      "name": "Preparar Payload PCO",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 360],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const update = $input.item.json;\n\n// Mapeo de campos internos a campos de la API de PCO\nconst pcoFieldMap = {\n  'first_name': 'first_name',\n  'last_name': 'last_name',\n  'phone': null,        // Los teléfonos se manejan vía sub-recurso\n  'email': null         // Los emails se manejan vía sub-recurso\n};\n\nconst pcoField = pcoFieldMap[update.field_name];\nconst isSubResource = update.field_name === 'phone' || update.field_name === 'email';\n\nreturn {\n  json: {\n    ...update,\n    pcoField,\n    isSubResource,\n    patchUrl: `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}`,\n    patchBody: pcoField ? JSON.stringify({\n      data: {\n        type: 'Person',\n        id: update.pco_id,\n        attributes: { [pcoField]: update.new_value }\n      }\n    }) : null\n  }\n};\n"
+      }
+    },
+    {
+      "id": "check-is-direct-field",
+      "name": "¿Campo directo o sub-recurso?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1200, 360],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "is-direct",
+              "leftValue": "={{ $json.isSubResource }}",
+              "rightValue": false,
+              "operator": { "type": "boolean", "operation": "equal" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "patch-pco-person",
+      "name": "PATCH Persona en PCO",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1440, 240],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.patchUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={{ $json.patchBody }}",
+        "options": {
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "pco-basic-auth",
+          "name": "PCO API"
+        }
+      }
+    },
+    {
+      "id": "update-phone-email-pco",
+      "name": "Actualizar Teléfono/Email en PCO",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1440, 480],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const update = $input.item.json;\nconst appId = $env.PCO_APP_ID;\nconst secret = $env.PCO_SECRET;\nconst auth = 'Basic ' + Buffer.from(`${appId}:${secret}`).toString('base64');\nconst headers = {\n  'Authorization': auth,\n  'Content-Type': 'application/json',\n  'Accept': 'application/json'\n};\n\nlet result = { status: 'unknown', field: update.field_name };\n\nif (update.field_name === 'phone') {\n  // Primero buscar el teléfono primario existente\n  const phonesResp = await fetch(\n    `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/phone_numbers?where[primary]=true`,\n    { headers }\n  );\n  const phonesData = await phonesResp.json();\n  const primaryPhone = phonesData.data?.[0];\n\n  if (primaryPhone) {\n    // Actualizar el teléfono primario existente\n    const patchResp = await fetch(\n      `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/phone_numbers/${primaryPhone.id}`,\n      {\n        method: 'PATCH',\n        headers,\n        body: JSON.stringify({\n          data: { type: 'PhoneNumber', id: primaryPhone.id, attributes: { number: update.new_value } }\n        })\n      }\n    );\n    result = { status: patchResp.ok ? 'updated' : 'error', field: 'phone', httpStatus: patchResp.status };\n  } else {\n    // Crear nuevo número de teléfono\n    const postResp = await fetch(\n      `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/phone_numbers`,\n      {\n        method: 'POST',\n        headers,\n        body: JSON.stringify({\n          data: { type: 'PhoneNumber', attributes: { number: update.new_value, location: 'Mobile', primary: true } }\n        })\n      }\n    );\n    result = { status: postResp.ok ? 'created' : 'error', field: 'phone', httpStatus: postResp.status };\n  }\n} else if (update.field_name === 'email') {\n  const emailsResp = await fetch(\n    `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/emails?where[primary]=true`,\n    { headers }\n  );\n  const emailsData = await emailsResp.json();\n  const primaryEmail = emailsData.data?.[0];\n\n  if (primaryEmail) {\n    const patchResp = await fetch(\n      `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/emails/${primaryEmail.id}`,\n      {\n        method: 'PATCH',\n        headers,\n        body: JSON.stringify({\n          data: { type: 'Email', id: primaryEmail.id, attributes: { address: update.new_value } }\n        })\n      }\n    );\n    result = { status: patchResp.ok ? 'updated' : 'error', field: 'email', httpStatus: patchResp.status };\n  } else {\n    const postResp = await fetch(\n      `https://api.planningcenteronline.com/people/v2/people/${update.pco_id}/emails`,\n      {\n        method: 'POST',\n        headers,\n        body: JSON.stringify({\n          data: { type: 'Email', attributes: { address: update.new_value, location: 'Home', primary: true } }\n        })\n      }\n    );\n    result = { status: postResp.ok ? 'created' : 'error', field: 'email', httpStatus: postResp.status };\n  }\n}\n\nreturn [{ json: { ...update, pcoResult: result } }];\n"
+      }
+    },
+    {
+      "id": "mark-applied",
+      "name": "Marcar como Aplicado en Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 360],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/pending_updates",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "id", "value": "=eq.{{ $json.id }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"status\": \"applied\",\n  \"applied_at\": \"{{ $now.toISOString() }}\"\n}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Aplicar Actualizaciones Pendientes": {
+      "main": [[{ "node": "Obtener Actualizaciones Pendientes", "type": "main", "index": 0 }]]
+    },
+    "Cron cada hora": {
+      "main": [[{ "node": "Obtener Actualizaciones Pendientes", "type": "main", "index": 0 }]]
+    },
+    "Obtener Actualizaciones Pendientes": {
+      "main": [[{ "node": "Procesar Actualización", "type": "main", "index": 0 }]]
+    },
+    "Procesar Actualización": {
+      "main": [[{ "node": "Preparar Payload PCO", "type": "main", "index": 0 }]]
+    },
+    "Preparar Payload PCO": {
+      "main": [[{ "node": "¿Campo directo o sub-recurso?", "type": "main", "index": 0 }]]
+    },
+    "¿Campo directo o sub-recurso?": {
+      "main": [
+        [{ "node": "PATCH Persona en PCO", "type": "main", "index": 0 }],
+        [{ "node": "Actualizar Teléfono/Email en PCO", "type": "main", "index": 0 }]
+      ]
+    },
+    "PATCH Persona en PCO": {
+      "main": [[{ "node": "Marcar como Aplicado en Supabase", "type": "main", "index": 0 }]]
+    },
+    "Actualizar Teléfono/Email en PCO": {
+      "main": [[{ "node": "Marcar como Aplicado en Supabase", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "pinData": {},
+  "tags": [{ "name": "PCO Directory" }]
+}

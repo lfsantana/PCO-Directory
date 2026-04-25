@@ -1,0 +1,174 @@
+{
+  "name": "03 - Enviar Mensajes de Actualización (ya en directorio)",
+  "nodes": [
+    {
+      "id": "manual-trigger",
+      "name": "Iniciar Envío de Actualización",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "parameters": {}
+    },
+    {
+      "id": "get-active-members",
+      "name": "Obtener Miembros en Directorio",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "whatsapp_optin_status", "value": "eq.approved" },
+            { "name": "phone", "value": "not.is.null" },
+            { "name": "conversation_state", "value": "eq.idle" },
+            { "name": "select", "value": "*" },
+            { "name": "order", "value": "last_name.asc" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "split-members",
+      "name": "Procesar uno a uno",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const members = $input.first().json;\nif (!Array.isArray(members) || members.length === 0) {\n  console.log('No hay miembros activos para enviar actualización');\n  return [];\n}\nconsole.log(`Procesando ${members.length} miembros para actualización de datos`);\nreturn members.map(m => ({ json: m }));\n"
+      }
+    },
+    {
+      "id": "prepare-template-vars",
+      "name": "Preparar Variables de Plantilla",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 300],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const member = $input.item.json;\nconst churchName = $env.CHURCH_NAME || 'la iglesia';\n\nconst photoStatus = member.photo_url ? '✅ Actualizada' : '⚠️ No registrada';\n\nreturn {\n  json: {\n    ...member,\n    twilio_to: `whatsapp:${member.phone}`,\n    content_variables: JSON.stringify({\n      '1': member.first_name || 'Miembro',\n      '2': churchName,\n      '3': member.first_name || '',\n      '4': member.last_name || '',\n      '5': member.phone || 'No registrado',\n      '6': member.email || 'No registrado',\n      '7': member.household_name || 'No registrado',\n      '8': photoStatus\n    })\n  }\n};\n"
+      }
+    },
+    {
+      "id": "send-update-template",
+      "name": "Enviar WhatsApp Actualización",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.twilio.com/2010-04-01/Accounts/{{ $env.TWILIO_ACCOUNT_SID }}/Messages.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "To", "value": "={{ $json.twilio_to }}" },
+            { "name": "From", "value": "={{ $env.TWILIO_WHATSAPP_FROM }}" },
+            { "name": "ContentSid", "value": "={{ $env.TWILIO_UPDATE_TEMPLATE_SID }}" },
+            { "name": "ContentVariables", "value": "={{ $json.content_variables }}" }
+          ]
+        },
+        "options": {
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "twilio-basic-auth",
+          "name": "Twilio API"
+        }
+      }
+    },
+    {
+      "id": "update-member-state",
+      "name": "Actualizar Estado en Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1440, 300],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "pco_id", "value": "=eq.{{ $('Preparar Variables de Plantilla').item.json.pco_id }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"conversation_state\": \"awaiting_update_response\",\n  \"last_message_sent_at\": \"{{ $now.toISOString() }}\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "log-message",
+      "name": "Registrar Mensaje Enviado",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/message_log",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"pco_id\": \"{{ $('Preparar Variables de Plantilla').item.json.pco_id }}\",\n  \"direction\": \"outbound\",\n  \"message_type\": \"template\",\n  \"template_name\": \"directorio_actualizacion\",\n  \"twilio_message_sid\": \"{{ $('Enviar WhatsApp Actualización').item.json.sid }}\",\n  \"whatsapp_status\": \"{{ $('Enviar WhatsApp Actualización').item.json.status }}\"\n}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Iniciar Envío de Actualización": {
+      "main": [[{ "node": "Obtener Miembros en Directorio", "type": "main", "index": 0 }]]
+    },
+    "Obtener Miembros en Directorio": {
+      "main": [[{ "node": "Procesar uno a uno", "type": "main", "index": 0 }]]
+    },
+    "Procesar uno a uno": {
+      "main": [[{ "node": "Preparar Variables de Plantilla", "type": "main", "index": 0 }]]
+    },
+    "Preparar Variables de Plantilla": {
+      "main": [[{ "node": "Enviar WhatsApp Actualización", "type": "main", "index": 0 }]]
+    },
+    "Enviar WhatsApp Actualización": {
+      "main": [[{ "node": "Actualizar Estado en Supabase", "type": "main", "index": 0 }]]
+    },
+    "Actualizar Estado en Supabase": {
+      "main": [[{ "node": "Registrar Mensaje Enviado", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "pinData": {},
+  "tags": [{ "name": "PCO Directory" }]
+}

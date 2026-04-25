@@ -1,0 +1,147 @@
+{
+  "_instrucciones": {
+    "paso_1": "Ve a Twilio Console → Messaging → Content Template Builder",
+    "paso_2": "Crea cada plantilla con los datos a continuación usando 'Create new template'",
+    "paso_3": "Selecciona 'Quick Reply' como tipo de contenido",
+    "paso_4": "Espera aprobación de Meta (usualmente 24-48h). El estado cambia a 'Approved'",
+    "paso_5": "Copia el 'Content SID' (HXxxx) de cada plantilla y pégalo en tu .env",
+    "nota_variables": "Los placeholders {{1}}, {{2}}, etc. son reemplazados por n8n al enviar",
+    "categoria": "UTILITY — mensajes transaccionales relacionados con la membresía",
+    "idioma": "es"
+  },
+
+  "templates": [
+    {
+      "friendly_name": "directorio_optin_solicitud",
+      "idioma": "es",
+      "categoria": "UTILITY",
+      "descripcion": "Solicitud de opt-in al directorio para miembros que aún no han dado permiso",
+      "variables": {
+        "1": "Nombre de pila del miembro (ej: Carlos)",
+        "2": "Nombre de la iglesia (ej: Iglesia Gracia)",
+        "3": "Nombre (first_name del miembro)",
+        "4": "Apellido (last_name del miembro)",
+        "5": "Teléfono registrado en PCO",
+        "6": "Email registrado en PCO",
+        "7": "Nombre del hogar (household_name)",
+        "8": "Estado de la foto ('✅ Actualizada' o '⚠️ No registrada')"
+      },
+      "body": "Hola {{1}}, te escribimos de {{2}}.\n\nEstamos configurando el *directorio de miembros*, accesible únicamente para miembros a través de la app ChurchCenter. Este directorio no es público.\n\nTus datos registrados son:\n• Nombre: {{3}} {{4}}\n• Teléfono: {{5}}\n• Email: {{6}}\n• Familia: {{7}}\n• Foto de perfil: {{8}}\n\n¿Deseas ser incluido/a en el directorio de miembros?",
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Si, acepto",
+          "payload": "opt_in_yes"
+        },
+        {
+          "type": "QUICK_REPLY",
+          "text": "No incluir",
+          "payload": "opt_in_no"
+        },
+        {
+          "type": "QUICK_REPLY",
+          "text": "Modificar mis datos",
+          "payload": "opt_in_modify"
+        }
+      ],
+      "twilio_content_api_body": {
+        "friendly_name": "directorio_optin_solicitud",
+        "language": "es",
+        "variables": {
+          "1": "Carlos",
+          "2": "Iglesia Gracia",
+          "3": "Carlos",
+          "4": "López",
+          "5": "+52 55 1234 5678",
+          "6": "carlos@email.com",
+          "7": "Familia López",
+          "8": "✅ Actualizada"
+        },
+        "types": {
+          "twilio/quick-reply": {
+            "body": "Hola {{1}}, te escribimos de {{2}}.\n\nEstamos configurando el *directorio de miembros*, accesible únicamente para miembros a través de la app ChurchCenter. Este directorio no es público.\n\nTus datos registrados son:\n• Nombre: {{3}} {{4}}\n• Teléfono: {{5}}\n• Email: {{6}}\n• Familia: {{7}}\n• Foto de perfil: {{8}}\n\n¿Deseas ser incluido/a en el directorio de miembros?",
+            "actions": [
+              { "title": "Si, acepto", "id": "opt_in_yes" },
+              { "title": "No incluir", "id": "opt_in_no" },
+              { "title": "Modificar mis datos", "id": "opt_in_modify" }
+            ]
+          }
+        }
+      }
+    },
+
+    {
+      "friendly_name": "directorio_actualizacion",
+      "idioma": "es",
+      "categoria": "UTILITY",
+      "descripcion": "Mensaje para miembros que ya están en el directorio, para verificar o actualizar datos",
+      "variables": {
+        "1": "Nombre de pila del miembro (ej: Carlos)",
+        "2": "Nombre de la iglesia (ej: Iglesia Gracia)",
+        "3": "Nombre (first_name del miembro)",
+        "4": "Apellido (last_name del miembro)",
+        "5": "Teléfono registrado en PCO",
+        "6": "Email registrado en PCO",
+        "7": "Nombre del hogar (household_name)",
+        "8": "Estado de la foto ('✅ Actualizada' o '⚠️ No registrada')"
+      },
+      "body": "Hola {{1}}, te escribimos de {{2}}.\n\nActualmente estás incluido/a en el *directorio de miembros* de la iglesia, accesible solo para miembros en ChurchCenter.\n\nTus datos actuales son:\n• Nombre: {{3}} {{4}}\n• Teléfono: {{5}}\n• Email: {{6}}\n• Familia: {{7}}\n• Foto de perfil: {{8}}\n\n¿Está todo correcto o deseas hacer algún cambio?",
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Todo correcto",
+          "payload": "all_correct"
+        },
+        {
+          "type": "QUICK_REPLY",
+          "text": "Actualizar mis datos",
+          "payload": "update_data"
+        },
+        {
+          "type": "QUICK_REPLY",
+          "text": "Eliminarme",
+          "payload": "remove_me"
+        }
+      ],
+      "twilio_content_api_body": {
+        "friendly_name": "directorio_actualizacion",
+        "language": "es",
+        "variables": {
+          "1": "Carlos",
+          "2": "Iglesia Gracia",
+          "3": "Carlos",
+          "4": "López",
+          "5": "+52 55 1234 5678",
+          "6": "carlos@email.com",
+          "7": "Familia López",
+          "8": "✅ Actualizada"
+        },
+        "types": {
+          "twilio/quick-reply": {
+            "body": "Hola {{1}}, te escribimos de {{2}}.\n\nActualmente estás incluido/a en el *directorio de miembros* de la iglesia, accesible solo para miembros en ChurchCenter.\n\nTus datos actuales son:\n• Nombre: {{3}} {{4}}\n• Teléfono: {{5}}\n• Email: {{6}}\n• Familia: {{7}}\n• Foto de perfil: {{8}}\n\n¿Está todo correcto o deseas hacer algún cambio?",
+            "actions": [
+              { "title": "Todo correcto", "id": "all_correct" },
+              { "title": "Actualizar mis datos", "id": "update_data" },
+              { "title": "Eliminarme", "id": "remove_me" }
+            ]
+          }
+        }
+      }
+    }
+  ],
+
+  "guia_rechazo_meta": {
+    "razones_comunes": [
+      "Variables con datos sensibles sin contexto (evitar solo poner email/teléfono sin explicación)",
+      "Lenguaje que parezca marketing o comercial",
+      "Plantillas demasiado cortas sin contexto suficiente",
+      "Botones con emojis (algunos los rechazan — usar texto plano si hay rechazo)"
+    ],
+    "si_rechazan": [
+      "Eliminar emojis de los botones",
+      "Agregar más contexto en el cuerpo del mensaje",
+      "Cambiar 'directorio de miembros' por 'directorio interno de la congregación'",
+      "Reenviar a revisión — Meta permite re-submission"
+    ]
+  }
+}

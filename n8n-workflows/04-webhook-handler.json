@@ -1,0 +1,286 @@
+{
+  "name": "04 - Webhook Handler (Respuestas de WhatsApp)",
+  "nodes": [
+    {
+      "id": "twilio-webhook",
+      "name": "Twilio Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "pco-directory-twilio",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "twilio-incoming",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": false
+        }
+      }
+    },
+    {
+      "id": "parse-message",
+      "name": "Parsear Mensaje Entrante",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\n\n// Twilio envía form-encoded: From, Body, ButtonPayload, etc.\nconst from = body.From || '';\nconst messageBody = (body.Body || '').trim();\nconst buttonPayload = body.ButtonPayload || '';\nconst messageSid = body.MessageSid || '';\n\n// Normalizar teléfono: quitar 'whatsapp:' prefix\nconst phone = from.replace('whatsapp:', '').replace(/\\s+/g, '');\n\nconsole.log(`Mensaje recibido de ${phone}: '${messageBody}' (botón: '${buttonPayload}')`);\n\nreturn [{\n  json: {\n    from,\n    phone,\n    messageBody,\n    buttonPayload,\n    messageSid,\n    receivedAt: new Date().toISOString()\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "lookup-member",
+      "name": "Buscar Miembro por Teléfono",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "phone", "value": "=eq.{{ $json.phone }}" },
+            { "name": "select", "value": "*" },
+            { "name": "limit", "value": "1" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "state-machine",
+      "name": "Máquina de Estados",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const parsedMsg = $('Parsear Mensaje Entrante').first().json;\nconst supabaseResult = $('Buscar Miembro por Teléfono').first().json;\n\nconst phone = parsedMsg.phone;\nconst from = parsedMsg.from;\nconst body = parsedMsg.messageBody.trim();\nconst buttonPayload = parsedMsg.buttonPayload;\nconst members = Array.isArray(supabaseResult) ? supabaseResult : [supabaseResult];\nconst member = members[0];\n\n// Miembro no encontrado\nif (!member || !member.pco_id) {\n  return [{\n    json: {\n      replyMessage: 'Lo sentimos, no encontramos tu número en nuestra base de datos. Comunícate con la secretaría de la iglesia para actualizar tu información.',\n      memberFound: false,\n      memberId: null,\n      pcoId: null,\n      updateData: null,\n      pcoUpdate: null,\n      replyTo: from\n    }\n  }];\n}\n\nconst state = member.conversation_state || 'idle';\nlet replyMessage = '';\nlet updateData = {};\nlet pcoUpdate = null;\nconst pcoId = member.pco_id;\nconst memberId = member.id;\n\n// --- Respuestas a opt-in ---\nif (buttonPayload === 'opt_in_yes' || /^(s[ií]|si acepto|acepto|yes)$/i.test(body)) {\n  if (state === 'awaiting_optin_response') {\n    updateData = {\n      whatsapp_optin_status: 'approved',\n      conversation_state: 'idle',\n      directory_status: 'active',\n      whatsapp_optin_responded_at: new Date().toISOString()\n    };\n    replyMessage = `¡Gracias, ${member.first_name}! Has sido incluido/a en el directorio de miembros. Podrás ser encontrado/a por otros miembros a través de la app ChurchCenter.`;\n  }\n}\nelse if (buttonPayload === 'opt_in_no' || /^(no|no incluir|no me incluyan)$/i.test(body)) {\n  if (state === 'awaiting_optin_response') {\n    updateData = {\n      whatsapp_optin_status: 'denied',\n      conversation_state: 'idle',\n      whatsapp_optin_responded_at: new Date().toISOString()\n    };\n    replyMessage = 'Entendido. No aparecerás en el directorio de miembros. Si cambias de opinión en el futuro, no dudes en contactarnos.';\n  }\n}\n// --- Respuestas a actualización ---\nelse if (buttonPayload === 'all_correct' || /^(todo correcto|correcto|ok|está bien|esta bien|todo bien)$/i.test(body)) {\n  if (state === 'awaiting_update_response') {\n    updateData = { conversation_state: 'idle' };\n    replyMessage = `Perfecto, ${member.first_name}. Tus datos en el directorio están al día. ¡Gracias!`;\n  }\n}\nelse if (buttonPayload === 'remove_me' || /^(eliminarme|quitar|eliminar|quitarme)$/i.test(body)) {\n  if (state === 'awaiting_update_response') {\n    updateData = {\n      whatsapp_optin_status: 'removed',\n      conversation_state: 'idle',\n      directory_status: 'inactive',\n      whatsapp_optin_responded_at: new Date().toISOString()\n    };\n    replyMessage = `${member.first_name}, hemos procesado tu solicitud. Serás removido/a del directorio de miembros en las próximas horas.`;\n    pcoUpdate = { pcoId, field: 'directory_status', newValue: 'inactive' };\n  }\n}\n// --- Iniciar modificación de datos ---\nelse if (\n  buttonPayload === 'opt_in_modify' ||\n  buttonPayload === 'update_data' ||\n  /^(modificar|actualizar|modificar mis datos|actualizar datos|cambiar)$/i.test(body)\n) {\n  updateData = { conversation_state: 'selecting_field' };\n  replyMessage = `¿Qué dato deseas modificar, ${member.first_name}?\\n\\n1️⃣ Nombre (actual: ${member.first_name || 'No registrado'})\\n2️⃣ Apellido (actual: ${member.last_name || 'No registrado'})\\n3️⃣ Teléfono (actual: ${member.phone || 'No registrado'})\\n4️⃣ Email (actual: ${member.email || 'No registrado'})\\n\\nResponde con el número de la opción.`;\n}\n// --- Selección de campo a modificar ---\nelse if (state === 'selecting_field') {\n  const fieldMap = {\n    '1': 'first_name', 'nombre': 'first_name',\n    '2': 'last_name', 'apellido': 'last_name',\n    '3': 'phone', 'telefono': 'phone', 'teléfono': 'phone', 'cel': 'phone', 'celular': 'phone',\n    '4': 'email', 'correo': 'email', 'mail': 'email'\n  };\n  const field = fieldMap[body.toLowerCase()];\n\n  if (field) {\n    const fieldNames = {\n      'first_name': 'Nombre',\n      'last_name': 'Apellido',\n      'phone': 'Teléfono',\n      'email': 'Email'\n    };\n    updateData = {\n      conversation_state: `collecting_${field}`,\n      pending_update_field: field\n    };\n    replyMessage = `Por favor, escribe tu nuevo ${fieldNames[field]}:`;\n  } else {\n    replyMessage = 'Por favor responde con 1, 2, 3 o 4 para elegir qué dato modificar.';\n  }\n}\n// --- Recolección del nuevo valor ---\nelse if (state.startsWith('collecting_')) {\n  const field = state.replace('collecting_', '');\n  const fieldNames = {\n    'first_name': 'Nombre',\n    'last_name': 'Apellido',\n    'phone': 'Teléfono',\n    'email': 'Email'\n  };\n  updateData = {\n    conversation_state: 'confirming_update',\n    pending_update_field: field,\n    pending_update_value: body\n  };\n  replyMessage = `¿Confirmas cambiar tu ${fieldNames[field] || field} a:\\n\\n\"${body}\"\\n\\nResponde *Sí* para confirmar o *No* para cancelar.`;\n}\n// --- Confirmación del cambio ---\nelse if (state === 'confirming_update') {\n  if (/^(s[ií]|si|confirmo|yes)$/i.test(body)) {\n    const field = member.pending_update_field;\n    const newValue = member.pending_update_value;\n    updateData = {\n      [field]: newValue,\n      conversation_state: 'idle',\n      pending_update_field: null,\n      pending_update_value: null\n    };\n    replyMessage = '✅ Dato actualizado correctamente. Los cambios se reflejarán en tu perfil de ChurchCenter pronto.';\n    pcoUpdate = { pcoId, field, newValue };\n  } else {\n    updateData = {\n      conversation_state: 'idle',\n      pending_update_field: null,\n      pending_update_value: null\n    };\n    replyMessage = 'Cambio cancelado. Escribe \"modificar\" si deseas cambiar algún dato en el futuro.';\n  }\n}\n// --- Mensaje no reconocido ---\nelse {\n  replyMessage = `Hola ${member.first_name || ''}. No entendí tu respuesta. Escribe *modificar* para actualizar tus datos del directorio, o comunícate con la iglesia si necesitas ayuda.`;\n}\n\nreturn [{\n  json: {\n    replyMessage,\n    memberFound: true,\n    memberId,\n    pcoId,\n    updateData,\n    pcoUpdate,\n    replyTo: from,\n    inboundMessageSid: parsedMsg.messageSid\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "update-member-state",
+      "name": "Actualizar Estado del Miembro",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 300],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "id", "value": "=eq.{{ $json.memberId }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={{ JSON.stringify($json.updateData) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "log-inbound",
+      "name": "Registrar Mensaje Entrante",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 460],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/message_log",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"member_id\": \"{{ $json.memberId }}\",\n  \"pco_id\": \"{{ $json.pcoId }}\",\n  \"direction\": \"inbound\",\n  \"message_type\": \"freeform\",\n  \"message_body\": \"{{ $('Parsear Mensaje Entrante').first().json.messageBody }}\",\n  \"twilio_message_sid\": \"{{ $json.inboundMessageSid }}\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "check-pco-update",
+      "name": "¿Actualizar PCO?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1440, 300],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "has-pco-update",
+              "leftValue": "={{ $json.pcoUpdate }}",
+              "rightValue": "",
+              "operator": { "type": "object", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "update-pco-field",
+      "name": "Actualizar Campo en PCO",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 220],
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.planningcenteronline.com/people/v2/people/{{ $json.pcoUpdate.pcoId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"data\": {\n    \"type\": \"Person\",\n    \"id\": \"{{ $json.pcoUpdate.pcoId }}\",\n    \"attributes\": {\n      \"{{ $json.pcoUpdate.field }}\": \"{{ $json.pcoUpdate.newValue }}\"\n    }\n  }\n}",
+        "options": {
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "pco-basic-auth",
+          "name": "PCO API"
+        }
+      }
+    },
+    {
+      "id": "store-pending-update",
+      "name": "Guardar en pending_updates",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 380],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/pending_updates",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"member_id\": \"{{ $json.memberId }}\",\n  \"pco_id\": \"{{ $json.pcoUpdate.pcoId }}\",\n  \"field_name\": \"{{ $json.pcoUpdate.field }}\",\n  \"new_value\": \"{{ $json.pcoUpdate.newValue }}\",\n  \"status\": \"applied\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "send-reply",
+      "name": "Enviar Respuesta WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1920, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.twilio.com/2010-04-01/Accounts/{{ $env.TWILIO_ACCOUNT_SID }}/Messages.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "To", "value": "={{ $('Máquina de Estados').first().json.replyTo }}" },
+            { "name": "From", "value": "={{ $env.TWILIO_WHATSAPP_FROM }}" },
+            { "name": "Body", "value": "={{ $('Máquina de Estados').first().json.replyMessage }}" }
+          ]
+        },
+        "options": {
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "twilio-basic-auth",
+          "name": "Twilio API"
+        }
+      }
+    },
+    {
+      "id": "respond-webhook",
+      "name": "Responder 200 a Twilio",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2160, 300],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response></Response>",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              { "name": "Content-Type", "value": "text/xml" }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Twilio Webhook": {
+      "main": [[{ "node": "Parsear Mensaje Entrante", "type": "main", "index": 0 }]]
+    },
+    "Parsear Mensaje Entrante": {
+      "main": [[{ "node": "Buscar Miembro por Teléfono", "type": "main", "index": 0 }]]
+    },
+    "Buscar Miembro por Teléfono": {
+      "main": [[{ "node": "Máquina de Estados", "type": "main", "index": 0 }]]
+    },
+    "Máquina de Estados": {
+      "main": [
+        [
+          { "node": "Actualizar Estado del Miembro", "type": "main", "index": 0 },
+          { "node": "Registrar Mensaje Entrante", "type": "main", "index": 0 },
+          { "node": "¿Actualizar PCO?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "¿Actualizar PCO?": {
+      "main": [
+        [{ "node": "Actualizar Campo en PCO", "type": "main", "index": 0 }],
+        [{ "node": "Guardar en pending_updates", "type": "main", "index": 0 }]
+      ]
+    },
+    "Actualizar Campo en PCO": {
+      "main": [[{ "node": "Enviar Respuesta WhatsApp", "type": "main", "index": 0 }]]
+    },
+    "Guardar en pending_updates": {
+      "main": [[{ "node": "Enviar Respuesta WhatsApp", "type": "main", "index": 0 }]]
+    },
+    "Actualizar Estado del Miembro": {
+      "main": [[{ "node": "Enviar Respuesta WhatsApp", "type": "main", "index": 0 }]]
+    },
+    "Enviar Respuesta WhatsApp": {
+      "main": [[{ "node": "Responder 200 a Twilio", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "pinData": {},
+  "tags": [{ "name": "PCO Directory" }]
+}

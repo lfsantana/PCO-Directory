@@ -1,0 +1,208 @@
+{
+  "name": "02 - Enviar Mensajes de Opt-in",
+  "nodes": [
+    {
+      "id": "manual-trigger",
+      "name": "Iniciar Envío de Opt-in",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "parameters": {}
+    },
+    {
+      "id": "get-pending-members",
+      "name": "Obtener Miembros Pendientes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "whatsapp_optin_status", "value": "eq.pending" },
+            { "name": "phone", "value": "not.is.null" },
+            { "name": "select", "value": "*" },
+            { "name": "order", "value": "last_name.asc" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "check-has-members",
+      "name": "¿Hay miembros pendientes?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 300],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "has-data",
+              "leftValue": "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "split-members",
+      "name": "Procesar uno a uno",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 220],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Convierte el array de Supabase en items individuales para el loop\nconst members = $input.first().json;\nif (!Array.isArray(members) || members.length === 0) {\n  return [];\n}\nconsole.log(`Procesando ${members.length} miembros para opt-in`);\nreturn members.map(m => ({ json: m }));\n"
+      }
+    },
+    {
+      "id": "prepare-template-vars",
+      "name": "Preparar Variables de Plantilla",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1200, 220],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const member = $input.item.json;\nconst churchName = $env.CHURCH_NAME || 'la iglesia';\n\nconst photoStatus = member.photo_url ? '✅ Actualizada' : '⚠️ No registrada';\nconst phone = member.phone || 'No registrado';\nconst email = member.email || 'No registrado';\nconst household = member.household_name || 'No registrado';\n\nreturn {\n  json: {\n    ...member,\n    twilio_to: `whatsapp:${member.phone}`,\n    content_variables: JSON.stringify({\n      '1': member.first_name || 'Miembro',\n      '2': churchName,\n      '3': member.first_name || '',\n      '4': member.last_name || '',\n      '5': phone,\n      '6': email,\n      '7': household,\n      '8': photoStatus\n    })\n  }\n};\n"
+      }
+    },
+    {
+      "id": "send-whatsapp-template",
+      "name": "Enviar WhatsApp Opt-in",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1440, 220],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.twilio.com/2010-04-01/Accounts/{{ $env.TWILIO_ACCOUNT_SID }}/Messages.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "To", "value": "={{ $json.twilio_to }}" },
+            { "name": "From", "value": "={{ $env.TWILIO_WHATSAPP_FROM }}" },
+            { "name": "ContentSid", "value": "={{ $env.TWILIO_OPTIN_TEMPLATE_SID }}" },
+            { "name": "ContentVariables", "value": "={{ $json.content_variables }}" }
+          ]
+        },
+        "options": {
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "twilio-basic-auth",
+          "name": "Twilio API"
+        }
+      }
+    },
+    {
+      "id": "update-member-status",
+      "name": "Actualizar Estado en Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 220],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "pco_id", "value": "=eq.{{ $('Preparar Variables de Plantilla').item.json.pco_id }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"conversation_state\": \"awaiting_optin_response\",\n  \"whatsapp_optin_sent_at\": \"{{ $now.toISOString() }}\",\n  \"last_message_sent_at\": \"{{ $now.toISOString() }}\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "log-message",
+      "name": "Registrar Mensaje Enviado",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1920, 220],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/message_log",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"pco_id\": \"{{ $('Preparar Variables de Plantilla').item.json.pco_id }}\",\n  \"direction\": \"outbound\",\n  \"message_type\": \"template\",\n  \"template_name\": \"directorio_optin_solicitud\",\n  \"twilio_message_sid\": \"{{ $('Enviar WhatsApp Opt-in').item.json.sid }}\",\n  \"whatsapp_status\": \"{{ $('Enviar WhatsApp Opt-in').item.json.status }}\"\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "no-members",
+      "name": "Sin miembros pendientes",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [960, 420],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Iniciar Envío de Opt-in": {
+      "main": [[{ "node": "Obtener Miembros Pendientes", "type": "main", "index": 0 }]]
+    },
+    "Obtener Miembros Pendientes": {
+      "main": [[{ "node": "¿Hay miembros pendientes?", "type": "main", "index": 0 }]]
+    },
+    "¿Hay miembros pendientes?": {
+      "main": [
+        [{ "node": "Procesar uno a uno", "type": "main", "index": 0 }],
+        [{ "node": "Sin miembros pendientes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Procesar uno a uno": {
+      "main": [[{ "node": "Preparar Variables de Plantilla", "type": "main", "index": 0 }]]
+    },
+    "Preparar Variables de Plantilla": {
+      "main": [[{ "node": "Enviar WhatsApp Opt-in", "type": "main", "index": 0 }]]
+    },
+    "Enviar WhatsApp Opt-in": {
+      "main": [[{ "node": "Actualizar Estado en Supabase", "type": "main", "index": 0 }]]
+    },
+    "Actualizar Estado en Supabase": {
+      "main": [[{ "node": "Registrar Mensaje Enviado", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "pinData": {},
+  "tags": [{ "name": "PCO Directory" }]
+}

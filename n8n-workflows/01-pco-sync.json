@@ -1,0 +1,67 @@
+{
+  "name": "01 - PCO Sync to Supabase",
+  "nodes": [
+    {
+      "id": "schedule-trigger",
+      "name": "Sync Diario 2am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "manual-trigger",
+      "name": "Ejecutar Manualmente",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 440],
+      "parameters": {}
+    },
+    {
+      "id": "fetch-pco-members",
+      "name": "Obtener Miembros de PCO",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 360],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Obtiene todos los miembros de PCO según los tipos configurados\n// Maneja paginación automáticamente\n\nconst appId = $env.PCO_APP_ID;\nconst secret = $env.PCO_SECRET;\nconst membershipTypes = ($env.PCO_MEMBERSHIP_TYPES || 'Miembro,Pastor').split(',').map(t => t.trim());\nconst auth = 'Basic ' + Buffer.from(`${appId}:${secret}`).toString('base64');\n\nfunction normalizePhone(raw) {\n  if (!raw) return null;\n  // Eliminar todo excepto dígitos y el + inicial\n  const digits = raw.replace(/[^\\d+]/g, '');\n  // Si no tiene código de país, devolver como está\n  return digits.startsWith('+') ? digits : '+' + digits;\n}\n\nconst allMembers = [];\n\nfor (const memberType of membershipTypes) {\n  let offset = 0;\n  let hasMore = true;\n\n  while (hasMore) {\n    const url = [\n      'https://api.planningcenteronline.com/people/v2/people',\n      `?where[membership]=${encodeURIComponent(memberType)}`,\n      `&include=emails,phone_numbers,households`,\n      `&per_page=100`,\n      `&offset=${offset}`\n    ].join('');\n\n    const response = await fetch(url, {\n      headers: { 'Authorization': auth, 'Accept': 'application/json' }\n    });\n\n    if (!response.ok) {\n      throw new Error(`PCO API error ${response.status}: ${await response.text()}`);\n    }\n\n    const body = await response.json();\n    const people = body.data || [];\n    const included = body.included || [];\n\n    for (const person of people) {\n      const attrs = person.attributes;\n\n      // Buscar email primario en included\n      const emailRels = person.relationships?.emails?.data || [];\n      const primaryEmail = included.find(i =>\n        i.type === 'Email' &&\n        emailRels.some(r => r.id === i.id) &&\n        i.attributes.primary === true\n      );\n      // Si no hay primario, tomar el primero disponible\n      const anyEmail = included.find(i =>\n        i.type === 'Email' && emailRels.some(r => r.id === i.id)\n      );\n\n      // Buscar teléfono primario\n      const phoneRels = person.relationships?.phone_numbers?.data || [];\n      const primaryPhone = included.find(i =>\n        i.type === 'PhoneNumber' &&\n        phoneRels.some(r => r.id === i.id) &&\n        i.attributes.primary === true\n      );\n      const anyPhone = included.find(i =>\n        i.type === 'PhoneNumber' && phoneRels.some(r => r.id === i.id)\n      );\n\n      // Buscar household\n      const householdRels = person.relationships?.households?.data || [];\n      const household = included.find(i =>\n        i.type === 'Household' && householdRels.some(r => r.id === i.id)\n      );\n\n      const emailAddr = (primaryEmail || anyEmail)?.attributes?.address || null;\n      const phoneNum = (primaryPhone || anyPhone)?.attributes?.number || null;\n\n      allMembers.push({\n        pco_id: person.id,\n        first_name: attrs.first_name || null,\n        last_name: attrs.last_name || null,\n        email: emailAddr,\n        phone: normalizePhone(phoneNum),\n        photo_url: attrs.avatar || null,\n        household_name: household?.attributes?.name || null,\n        membership_type: memberType,\n        directory_status: attrs.directory_status || 'inactive',\n        pco_synced_at: new Date().toISOString()\n      });\n    }\n\n    hasMore = !!body.links?.next;\n    offset += 100;\n  }\n}\n\nconsole.log(`PCO Sync: ${allMembers.length} miembros obtenidos`);\nreturn allMembers.map(m => ({ json: m }));\n"
+      }
+    },
+    {
+      "id": "upsert-supabase",
+      "name": "Upsert en Supabase",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 360],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Agrupa todos los miembros y hace un upsert batch a Supabase\n// Procesa en lotes de 100 para respetar límites de payload\n\nconst supabaseUrl = $env.SUPABASE_URL;\nconst supabaseKey = $env.SUPABASE_SERVICE_KEY;\nconst allMembers = $input.all().map(item => item.json);\n\nconst BATCH_SIZE = 100;\nlet totalUpserted = 0;\nlet errors = [];\n\nfor (let i = 0; i < allMembers.length; i += BATCH_SIZE) {\n  const batch = allMembers.slice(i, i + BATCH_SIZE);\n\n  const response = await fetch(\n    `${supabaseUrl}/rest/v1/members`,\n    {\n      method: 'POST',\n      headers: {\n        'apikey': supabaseKey,\n        'Authorization': `Bearer ${supabaseKey}`,\n        'Content-Type': 'application/json',\n        'Prefer': 'resolution=merge-duplicates,return=representation'\n      },\n      body: JSON.stringify(batch)\n    }\n  );\n\n  if (!response.ok) {\n    const errText = await response.text();\n    errors.push(`Lote ${i}-${i + batch.length}: ${response.status} ${errText}`);\n    console.error('Error en upsert:', errText);\n  } else {\n    totalUpserted += batch.length;\n  }\n}\n\nconsole.log(`Supabase Upsert: ${totalUpserted}/${allMembers.length} miembros procesados`);\n\nreturn [{\n  json: {\n    total_processed: allMembers.length,\n    total_upserted: totalUpserted,\n    errors: errors,\n    synced_at: new Date().toISOString()\n  }\n}];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Sync Diario 2am": {
+      "main": [[{ "node": "Obtener Miembros de PCO", "type": "main", "index": 0 }]]
+    },
+    "Ejecutar Manualmente": {
+      "main": [[{ "node": "Obtener Miembros de PCO", "type": "main", "index": 0 }]]
+    },
+    "Obtener Miembros de PCO": {
+      "main": [[{ "node": "Upsert en Supabase", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "pinData": {},
+  "tags": [{ "name": "PCO Directory" }]
+}
